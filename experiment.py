@@ -55,7 +55,7 @@ CONFIG = {
 NONE_ID = "НЕМАЄ"
 
 # ----------------------------- читання даних -----------------------------
-def load_dataset(path, only_checked=True, limit=None):
+def load_dataset(path, only_checked=True, limit=None, dir_sheet="Довідник продуктів"):
     wb = load_workbook(path, data_only=True)
     ws = wb["Рядки інгредієнтів"]
     head = [c.value for c in ws[1]]
@@ -84,7 +84,9 @@ def load_dataset(path, only_checked=True, limit=None):
         })
     if limit:
         rows = rows[:limit]
-    d = wb["Довідник продуктів"]
+    if dir_sheet not in wb.sheetnames:
+        sys.exit(f"У файлі даних немає аркуша «{dir_sheet}»")
+    d = wb[dir_sheet]
     directory = []
     for r in d.iter_rows(min_row=2, values_only=True):
         if r[0]:
@@ -277,14 +279,16 @@ class GeminiBackend:
 
     def _retry(self, fn):
         delay = 10
-        for attempt in range(8):
+        for attempt in range(12):
             try:
                 return fn()
             except Exception as e:
                 msg = str(e)
-                if any(c in msg for c in ("429", "RESOURCE_EXHAUSTED", "503", "500", "UNAVAILABLE", "DEADLINE", "imed out", "Timeout")):
+                if any(c in msg for c in ("429", "RESOURCE_EXHAUSTED", "503", "500", "UNAVAILABLE", "DEADLINE", "imed out", "Timeout",
+                                         "getaddrinfo", "ConnectError", "Connection", "connection", "11001", "RemoteProtocol")):
                     why = "денний ліміт" if "PerDay" in msg or "per day" in msg.lower() else \
-                          ("ліміт на хвилину" if "429" in msg or "RESOURCE_EXHAUSTED" in msg else "сервер тимчасово недоступний")
+                          ("ліміт на хвилину" if "429" in msg or "RESOURCE_EXHAUSTED" in msg else
+                           ("немає з'єднання з інтернетом" if "getaddrinfo" in msg or "onnect" in msg else "сервер тимчасово недоступний"))
                     print(f"  {why} — чекаю {delay} с… ({msg[:160].strip()})")
                     time.sleep(delay); delay = min(delay * 2, 120); continue
                 raise
@@ -485,6 +489,8 @@ def main():
     ap.add_argument("--think", default=None, choices=["minimal", "low", "medium", "high"], help="рівень thinking")
     ap.add_argument("--embed", default=None, help="назва моделі ембедінгів, напр. gemini-embedding-2")
     ap.add_argument("--offline", action="store_true", help="лише з cache.json, без ключа й запитів до API")
+    ap.add_argument("--dir-sheet", default="Довідник продуктів", help="аркуш довідника, напр. «Довідник розширений»")
+    ap.add_argument("--out", default=None, help="файл звіту (типово results.xlsx)")
     ap.add_argument("--price-in", type=float, default=None, help="$ за 1 млн вхідних токенів LLM")
     ap.add_argument("--price-out", type=float, default=None, help="$ за 1 млн вихідних токенів LLM")
     ap.add_argument("--price-emb", type=float, default=None, help="$ за 1 млн токенів ембедінгів")
@@ -493,11 +499,12 @@ def main():
     if args.price_out is not None: CONFIG["price_llm_output_per_m"] = args.price_out
     if args.price_emb is not None: CONFIG["price_embed_per_m"] = args.price_emb
     if args.llm: CONFIG["llm_model"] = args.llm
+    if args.out: CONFIG["results"] = os.path.join(HERE, args.out) if not os.path.isabs(args.out) else args.out
     if args.embed: CONFIG["embed_model"] = args.embed
     if args.think: CONFIG["thinking_level"] = args.think
 
     mock = os.environ.get("MOCK") == "1"
-    rows, directory = load_dataset(CONFIG["dataset"], only_checked=not args.all, limit=args.limit)
+    rows, directory = load_dataset(CONFIG["dataset"], only_checked=not args.all, limit=args.limit, dir_sheet=args.dir_sheet)
     if not rows:
         sys.exit("Немає рядків із «Перевірено = так». Перевір таблицю або запусти з --all для пробного запуску.")
     print(f"Рядків: {len(rows)}; продуктів у довіднику: {len(directory)}"
@@ -518,10 +525,10 @@ def main():
         r["parts"] = split_parts(r["name"]) or ([r["name"]] if r["name"] else [])
 
     # --- метод 1: найкращий збіг для кожної частини ---
-    t0 = time.time()
     for r in rows:
+        t0 = time.perf_counter()
         r["m1"] = [best_trgm(p, directory) for p in r["parts"]]
-    trgm_sec = (time.time() - t0) / len(rows)
+        r["t1"] = time.perf_counter() - t0
 
     # --- ембедінги (довідник + частини + повні рядки) ---
     labels = [(d["id"], lab) for d in directory for lab in [d["name"]] + d["syn"]]
@@ -535,14 +542,22 @@ def main():
             if s > best.get(did, -1): best[did] = s
         return sorted(best.items(), key=lambda x: -x[1])[:k]
     for r in rows:
+        t0 = time.perf_counter()
         r["m2"] = [nearest(p)[0] for p in r["parts"]]
+        r["t2_local"] = time.perf_counter() - t0
+        t0 = time.perf_counter()
         cands = [i for i, _ in nearest(clean(r["text"]), CONFIG["top_k"])]
         for p in r["parts"]:
             for i, _ in nearest(p, 3):
                 if i not in cands: cands.append(i)
         r["cands"] = cands
-        r["emb_sec"] = E[clean(r["text"])]["sec"] + sum(E[p]["sec"] for p in r["parts"])
-        r["emb_tok"] = E[clean(r["text"])]["tok"] + sum(E[p]["tok"] for p in r["parts"])
+        r["t3_cands"] = time.perf_counter() - t0
+        # повнота відбору кандидатів: чи потрапили всі еталонні продукти до списку для LLM
+        r["cand_hit"] = bool(r["gold"]) and r["gold"] <= set(cands)
+        r["emb_parts_sec"] = sum(E[p]["sec"] for p in r["parts"])
+        r["emb_line_sec"] = E[clean(r["text"])]["sec"]
+        r["emb_parts_tok"] = sum(E[p]["tok"] for p in r["parts"])
+        r["emb_line_tok"] = E[clean(r["text"])]["tok"]
 
     # --- метод 3: мовна модель (для всіх рядків, з кешем) ---
     for i, r in enumerate(rows, 1):
@@ -592,29 +607,39 @@ def main():
 
     price_in, price_out, price_emb = (CONFIG["price_llm_input_per_m"], CONFIG["price_llm_output_per_m"],
                                       CONFIG["price_embed_per_m"])
-    def med(xs):
-        xs = sorted(xs); m = len(xs)
-        return 0.0 if not m else (xs[m // 2] if m % 2 else (xs[m // 2 - 1] + xs[m // 2]) / 2)
+    def tstats(xs):
+        xs = sorted(x * 1000 for x in xs); m = len(xs)
+        if not m: return dict(mean=0, med=0, p95=0, n=0)
+        med = xs[m // 2] if m % 2 else (xs[m // 2 - 1] + xs[m // 2]) / 2
+        p95 = xs[min(m - 1, math.ceil(0.95 * m) - 1)]
+        return dict(mean=sum(xs) / m, med=med, p95=p95, n=m)
+    # час обробки одного опису для кожного методу (лише запити й обчислення, без очікувань через ліміти)
+    T1 = lambda r: r["t1"]
+    T2 = lambda r: r["emb_parts_sec"] + r["t2_local"]
+    T3 = lambda r: r["emb_parts_sec"] + r["emb_line_sec"] + r["t3_cands"] + r["llm"]["sec"]
+    T4 = lambda r: r["t1"] + ((r["emb_parts_sec"] + r["t2_local"]) if r["p4_step"] >= 2 else 0) + \
+                   ((r["emb_line_sec"] + r["t3_cands"] + r["llm"]["sec"]) if r["p4_step"] == 3 else 0)
     def stats(rs):
         n = len(rs)
         res = {}
         llm_cost = lambda r: (r["llm"]["in"] * price_in + r["llm"]["out"] * price_out) / 1e6
-        emb_cost = lambda r: r["emb_tok"] * price_emb / 1e6
+        embp = lambda r: r["emb_parts_tok"] * price_emb / 1e6
+        embl = lambda r: r["emb_line_tok"] * price_emb / 1e6
         res["1. Нечіткий пошук (триграми)"] = dict(
             acc=acc(rs, lambda r: r["p1"]), qacc=sum(qty_ok(r, r["q"], r["u"]) for r in rs) / n,
-            ms=trgm_sec * 1000, cost=0.0, share=0.0)
+            t=tstats([T1(r) for r in rs]), cost=0.0, share=0.0)
         res["2. Векторний пошук"] = dict(
             acc=acc(rs, lambda r: r["p2"]), qacc=sum(qty_ok(r, r["q"], r["u"]) for r in rs) / n,
-            ms=med([r["emb_sec"] for r in rs]) * 1000, cost=sum(emb_cost(r) for r in rs) / n * 1000, share=0.0)
+            t=tstats([T2(r) for r in rs]), cost=sum(embp(r) for r in rs) / n * 1000, share=0.0)
         res["3. Мовна модель з кандидатами"] = dict(
             acc=acc(rs, lambda r: r["m3"]), qacc=sum(qty_ok(r, r["m3_q"], r["m3_u"]) for r in rs) / n,
-            ms=med([r["emb_sec"] + r["llm"]["sec"] for r in rs]) * 1000,
-            cost=sum(emb_cost(r) + llm_cost(r) for r in rs) / n * 1000, share=1.0)
+            t=tstats([T3(r) for r in rs]),
+            cost=sum(embp(r) + embl(r) + llm_cost(r) for r in rs) / n * 1000, share=1.0)
         res["4. Каскадний (запропонований)"] = dict(
             acc=acc(rs, lambda r: r["p4"]), qacc=sum(qty_ok(r, r["p4_q"], r["p4_u"]) for r in rs) / n,
-            ms=sum(trgm_sec + (r["emb_sec"] if r["p4_step"] >= 2 else 0) + (r["llm"]["sec"] if r["p4_step"] == 3 else 0)
-                   for r in rs) / n * 1000,  # для каскаду — середнє, бо більшість рядків обробляються без LLM
-            cost=sum((emb_cost(r) if r["p4_step"] >= 2 else 0) + (llm_cost(r) if r["p4_step"] == 3 else 0) for r in rs) / n * 1000,
+            t=tstats([T4(r) for r in rs]),
+            cost=sum((embp(r) if r["p4_step"] >= 2 else 0) + ((embl(r) + llm_cost(r)) if r["p4_step"] == 3 else 0)
+                     for r in rs) / n * 1000,
             share=sum(1 for r in rs if r["p4_step"] == 3) / n)
         return res
 
@@ -623,8 +648,10 @@ def main():
     print(f"\nПороги (валідація, {len(val)} рядків): τ1={tau1}, τ2={tau2}; каскад: τ1h={h1}, τ2h={h2}")
     print(f"Тестова вибірка: {len(test)} рядків\n")
     for name, s in S.items():
-        print(f"{name:34s} точність {s['acc']*100:5.1f}%  кількість/одиниця {s['qacc']*100:5.1f}%  "
-              f"{s['ms']:7.1f} мс  LLM {s['share']*100:5.1f}%")
+        print(f"{name:34s} точність {s['acc']*100:5.1f}%  час: медіана {s['t']['med']:7.1f} мс, "
+              f"середнє {s['t']['mean']:7.1f} мс  LLM {s['share']*100:5.1f}%")
+    hit_t = [r for r in test if r["gold"]]
+    print(f"Повнота відбору кандидатів (тест): {sum(r['cand_hit'] for r in hit_t)}/{len(hit_t)}")
 
     # --- звіт у Excel ---
     wb = Workbook(); H = PatternFill("solid", fgColor="D9E2F3"); B = Font(bold=True)
@@ -641,7 +668,7 @@ def main():
                  ("Режим", "ІМІТАЦІЯ (MOCK) — НЕ ДЛЯ СТАТТІ" if mock else ("відтворення з cache.json" if args.offline else "реальні запити до Gemini API")),
                  ("Включено неперевірені рядки", "так" if args.all else "ні"),
                  ("Рядків усього", len(rows)), ("Валідаційна вибірка", len(val)), ("Тестова вибірка", len(test)),
-                 ("Продуктів у довіднику", len(directory)), ("Кандидатів для LLM (k)", CONFIG["top_k"]),
+                 ("Аркуш довідника", args.dir_sheet), ("Продуктів у довіднику", len(directory)), ("Кандидатів для LLM (k)", CONFIG["top_k"]),
                  ("Поріг τ1 (метод 1)", tau1), ("Поріг τ2 (метод 2)", tau2),
                  ("Поріг каскаду τ1h", h1), ("Поріг каскаду τ2h", h2),
                  ("Точність LLM на валідації", round(acc3_val * 100, 1)),
@@ -650,11 +677,33 @@ def main():
                   f"{sum(r['llm']['in'] for r in rows)/len(rows):.0f}/{sum(r['llm']['out'] for r in rows)/len(rows):.0f}")]:
         info.append([k, v])
     info.column_dimensions["A"].width = 46; info.column_dimensions["B"].width = 40
+    def wilson(k, n, z=1.96):
+        if not n: return (0, 0)
+        p_ = k / n; den = 1 + z * z / n; c = (p_ + z * z / (2 * n)) / den
+        h_ = z * math.sqrt(p_ * (1 - p_) / n + z * z / (4 * n * n)) / den
+        return round((c - h_) * 100, 1), round((c + h_) * 100, 1)
     sheet("Таблиця 2 — методи",
-          ["Метод", "Точність продукту, %", "Точність кількості й одиниці, %", "Час на опис, мс (медіана; для каскаду — середнє)",
-           "Вартість на 1000 описів, $", "Частка звернень до LLM, %"],
-          [[n, round(s["acc"] * 100, 1), round(s["qacc"] * 100, 1), round(s["ms"], 1), round(s["cost"], 4),
-            round(s["share"] * 100, 1)] for n, s in S.items()], [34, 14, 16, 12, 14, 14])
+          ["Метод", "Точність продукту, %", "95% ДІ (Вілсон)", "Час: середнє, мс", "Час: медіана, мс", "Час: 95-й перцентиль, мс",
+           "Вимірювань", "Вартість на 1000 описів, $", "Частка звернень до LLM, %"],
+          [[n, round(s["acc"] * 100, 1), "%s–%s" % wilson(round(s["acc"] * len(test)), len(test)),
+            round(s["t"]["mean"], 1), round(s["t"]["med"], 1), round(s["t"]["p95"], 1), s["t"]["n"],
+            round(s["cost"], 4), round(s["share"] * 100, 1)] for n, s in S.items()], [34, 12, 14, 11, 11, 13, 11, 14, 14])
+    # повнота відбору кандидатів
+    def recall_rows(rs):
+        g = [r for r in rs if r["gold"]]
+        k = sum(r["cand_hit"] for r in g)
+        return [len(g), k, round(k / len(g) * 100, 1) if g else "", "%s–%s" % wilson(k, len(g))]
+    sheet("Повнота кандидатів", ["Вибірка", "Описів з продуктом у довіднику", "Еталон серед кандидатів", "Повнота, %", "95% ДІ"],
+          [["тест"] + recall_rows(test), ["усі"] + recall_rows(rows)], [12, 22, 20, 12, 14])
+    sheet("Кількість та одиниця", ["Метод", "Точність кількості й одиниці, %", "Примітка"],
+          [[n, round(s["qacc"] * 100, 1), "правила складено з урахуванням цих даних — показник завищений"
+            if not n.startswith("3.") else "визначає мовна модель"] for n, s in S.items()], [34, 18, 60])
+    # чутливість до «олії»: результати без рядків, де еталон — олія соняшникова, а в тексті «олія»
+    oil = lambda r: "P013" in r["gold"] and "олі" in r["text"].lower()
+    t_no = [r for r in test if not oil(r)]
+    S_no = stats(t_no)
+    sheet("Без рядків з «олія»", ["Метод", "Точність на тесті без «олії», %", "Описів", "Рядків з «олією» вилучено"],
+          [[n, round(s["acc"] * 100, 1), len(t_no), len(test) - len(t_no)] for n, s in S_no.items()], [34, 18, 10, 16])
     def by_group(field, order):
         data = []
         for g in order:
